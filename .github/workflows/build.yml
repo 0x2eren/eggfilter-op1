@@ -29,52 +29,56 @@ jobs:
           $nt = Get-ChildItem .wdk -Recurse -Filter ntddk.h -ErrorAction SilentlyContinue | Select-Object -First 1
           $wdf = Get-ChildItem .wdk -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1
           $wdfLib = Get-ChildItem .wdk -Recurse -Filter wdfdriverentry.lib -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $nt) { throw 'ntddk.h not found in WDK package' }
-          if (-not $wdf) { throw 'wdf.h not found in WDK package' }
-          if (-not $wdfLib) { throw 'wdfdriverentry.lib not found in WDK package' }
-          Write-Host ('NTDDK ' + $nt.FullName)
-          Write-Host ('WDF ' + $wdf.FullName)
-          Write-Host ('WDFLIB ' + $wdfLib.FullName)
-          $kmInc = Split-Path $nt.FullName
-          $wdfInc = Split-Path $wdf.FullName
-          $wdfLibDir = Split-Path $wdfLib.FullName
-          $kit = (Get-Item $kmInc).Parent.Parent.Parent.FullName
-          "EGG_KM_INC=$kmInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_WDF_INC=$wdfInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_WDF_LIB=$wdfLibDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_KIT=$kit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (-not ($nt -and $wdf -and $wdfLib)) { Write-Host "WDK incomplete"; exit 1 }
+          $kmInc   = $nt.DirectoryName
+          $wdfInc  = $wdf.DirectoryName
+          $wdfLibD = Split-Path $wdfLib.DirectoryName -Parent
+          Write-Host "KM=$kmInc WDF=$wdfInc LIB=$wdfLibD"
+          "EGG_KM_INC=$kmInc"     >> $env:GITHUB_ENV
+          "EGG_WDF_INC=$wdfInc"   >> $env:GITHUB_ENV
+          "EGG_WDF_LIB=$wdfLibD"  >> $env:GITHUB_ENV
 
       - name: Build driver
         shell: cmd
         run: |
-          cl /nologo /W4 /O2 /GF /Gz /Zl /c /FoEggFilter.obj driver\driver.c /I "%EGG_KM_INC%" /I "%EGG_WDF_INC%" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\shared" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\ucrt"
+          set DRIVEFLAGS=/kernel /W4 /O2 /GF /Gz /Zl /D_AMD64_ /D_WIN64 /D_WIN32_WINNT=0x0A00 /DNDEBUG
+          cl %DRIVEFLAGS% /c /FoEggFilter.obj driver\driver.c /I "%EGG_KM_INC%" /I "%EGG_WDF_INC%" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\shared" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\ucrt"
           if errorlevel 1 exit /b 1
-          link /nologo /OUT:driver\EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE EggFilter.obj /LIBPATH:"%EGG_KIT%\Lib\10.0.26100.0\km\x64" /LIBPATH:"%EGG_WDF_LIB%" wdfdriverentry.lib wdf01000.lib ntoskrnl.lib BufferOverflowK.lib
+          link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /OUT:EggFilter.sys EggFilter.obj /LIBPATH:"%EGG_WDF_LIB%" wdf01000.lib ntoskrnl.lib bufferoverflowfastfailk.lib
           if errorlevel 1 exit /b 1
 
       - name: Build engine
-        shell: cmd
+        shell: pwsh
         run: |
-          cl /nologo /W3 /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /FeEggEngine.exe user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /I user\src /I driver /link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib gdi32.lib d3d11.lib dxgi.lib setupapi.lib hid.lib ole32.lib
-          if errorlevel 1 exit /b 1
+          New-Item -ItemType Directory -Force build | Out-Null
+          cl /nologo /EHsc /O2 /std:c++17 /DWIN32 /D_WIN64 /Fo.\ user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /Fe:build\EggEngine.exe /link user32.lib d3d11.lib dxgi.lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item driver\EggFilter.sys,driver\EggFilter.inf dist\ -Force
-          Copy-Item EggEngine.exe,user\config.json dist\ -Force
-          Copy-Item tools\install.ps1,tools\uninstall.ps1 dist\ -Force
-          Compress-Archive -Path dist\* -DestinationPath EggFilter.zip -Force
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item EggFilter.sys pkg\
+          Copy-Item driver\EggFilter.inf pkg\
+          Copy-Item build\EggEngine.exe pkg\
+          Copy-Item user\config.json pkg\
+          Compress-Archive -Path pkg\* -DestinationPath eggfilter-op1.zip -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: EggFilter
-          path: EggFilter.zip
+          name: eggfilter-op1
+          path: eggfilter-op1.zip
 
       - name: Release
         uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
         with:
-          tag_name: v1.30
-          files: EggFilter.zip
+          files: eggfilter-op1.zip
+
+      - name: Release dev build
+        uses: softprops/action-gh-release@v2
+        with:
+          files: eggfilter-op1.zip
+          tag_name: dev
+          make_latest: true
