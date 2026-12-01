@@ -5,22 +5,33 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: microsoft/setup-msbuild@v2
-      - name: Add WDK
-        run: choco install windowsdriverkit10 --version=10.0.19041.0 -y
+      - name: NuGet WDK
+        run: nuget install Microsoft.Windows.SDK.CPP -Version 10.0.26100.6512 -ExcludeVersion -OutputDirectory _wdk
       - name: Build driver
-        run: msbuild driver\\EggFilter.vcxproj /p:Configuration=Release /p:Platform=x64
-      - name: Build engine
-        shell: pwsh
+        shell: cmd
         run: |
-          cmake -S user -B user/build -G "Visual Studio 17 2022" -A x64
-          cmake --build user/build --config Release
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cd driver
+          cl /nologo /W4 /O2 /D_AMD64_ /DAMD64 /DWIN64 /D_WIN64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNDIS_WDM=1 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=15 /GF /Gz /Zl /c /FoEggFilter.obj driver.c /I "..\_wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.6512\km" /I "..\_wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.6512\shared" /I "%WindowsSdkDir%Include\10.0.26100.0\km" /I "%WindowsSdkDir%Include\10.0.26100.0\shared"
+          if errorlevel 1 exit /b 1
+          link /nologo /OUT:EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE EggFilter.obj wdfdriverentry.lib wdf01000.lib ntoskrnl.lib /LIBPATH:"%WindowsSdkDir%Lib\10.0.26100.0\km\x64" /LIBPATH:"..\_wdk\Microsoft.Windows.SDK.CPP\Lib\10.0.26100.6512\km\x64"
+          if errorlevel 1 exit /b 1
+          cd ..
+      - name: Build engine
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /W3 /O2 /EHsc /std:c++20 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Feuser\EggEngine.exe user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /I user\src /I driver /link kernel32.lib user32.lib d3d11.lib dxgi.lib setupapi.lib hid.lib ole32.lib
       - name: Zip
         shell: pwsh
-        run: Compress-Archive -Path driver\\build\\x64\\Release\\EggFilter.sys,driver\\EggFilter.inf,user\\build\\Release\\EggEngine.exe,user\\config.json,README.md -DestinationPath EggFilter.zip
-      - uses: actions/upload-artifact@v4
-        with: {name: eggfilter, path: EggFilter.zip}
+        run: Compress-Archive -Path driver\EggFilter.sys,driver\EggFilter.inf,user\EggEngine.exe,user\config.json -DestinationPath EggFilter.zip -Force
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EggFilter
+          path: EggFilter.zip
       - name: Release
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref,'refs/tags/')
-        with: {files: EggFilter.zip}
+        with:
+          tag_name: v1.${{ github.run_number }}
+          files: EggFilter.zip
