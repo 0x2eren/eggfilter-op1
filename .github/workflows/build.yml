@@ -3,28 +3,70 @@ on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: NuGet WDK
-        run: nuget install Microsoft.Windows.SDK.CPP -Version 10.0.26100.6512 -ExcludeVersion -OutputDirectory _wdk
+      - name: MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: locate WDK
+        shell: cmd
+        run: |
+          set "KIT=C:\Program Files (x86)\Windows Kits\10"
+          set "SDKV="
+          for /d %%d in ("%KIT%\Include\10.0.*") do if exist "%%d\km\wdf.h" set "SDKV=%%~nxd"
+          if "%SDKV%"=="" exit /b 1
+          echo WDK %SDKV%
+          echo SDKV=%SDKV%>> %GITHUB_ENV%
       - name: Build driver
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          set "KIT=C:\Program Files (x86)\Windows Kits\10"
           cd driver
-          cl /nologo /W4 /O2 /D_AMD64_ /DAMD64 /DWIN64 /D_WIN64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNDIS_WDM=1 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=15 /GF /Gz /Zl /c /FoEggFilter.obj driver.c /I "..\_wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.6512\km" /I "..\_wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.6512\shared" /I "%WindowsSdkDir%Include\10.0.26100.0\km" /I "%WindowsSdkDir%Include\10.0.26100.0\shared"
+          cl /nologo /W3 /O2 /D_AMD64_ /DAMD64 /DWIN64 /D_WIN64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /GF /Gz /Zl /c /FoEggFilter.obj driver.c /I "%KIT%\Include\%SDKV%\km" /I "%KIT%\Include\%SDKV%\shared" /I "%KIT%\Include\%SDKV%\ucrt"
           if errorlevel 1 exit /b 1
-          link /nologo /OUT:EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE EggFilter.obj wdfdriverentry.lib wdf01000.lib ntoskrnl.lib /LIBPATH:"%WindowsSdkDir%Lib\10.0.26100.0\km\x64" /LIBPATH:"..\_wdk\Microsoft.Windows.SDK.CPP\Lib\10.0.26100.6512\km\x64"
+          link /nologo /OUT:EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:FxDriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE /LIBPATH:"%KIT%\Lib\%SDKV%\km\x64" EggFilter.obj wdfdriverentry.lib wdf01000.lib ntoskrnl.lib BufferOverflowK.lib
           if errorlevel 1 exit /b 1
           cd ..
       - name: Build engine
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /W3 /O2 /EHsc /std:c++20 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Feuser\EggEngine.exe user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /I user\src /I driver /link kernel32.lib user32.lib d3d11.lib dxgi.lib setupapi.lib hid.lib ole32.lib
-      - name: Zip
+          if not exist user\bin mkdir user\bin
+          cl /nologo /W3 /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Feuser\bin\EggEngine.exe user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /I user\src /I driver /link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib gdi32.lib d3d11.lib dxgi.lib setupapi.lib hid.lib ole32.lib
+          if errorlevel 1 exit /b 1
+      - name: Sign driver
         shell: pwsh
-        run: Compress-Archive -Path driver\EggFilter.sys,driver\EggFilter.inf,user\EggEngine.exe,user\config.json -DestinationPath EggFilter.zip -Force
+        run: |
+          $kit = "C:\Program Files (x86)\Windows Kits\10"
+          $bin = Join-Path $kit "bin\$env:SDKV\x64"
+          if (-not (Test-Path (Join-Path $bin "signtool.exe"))) {
+            $bin = (Get-ChildItem (Join-Path $kit "bin") -Directory | Where-Object { Test-Path (Join-Path $_.FullName "x64\signtool.exe") } | Sort-Object Name -Descending | Select-Object -First 1).FullName + "\x64"
+          }
+          $signtool = Join-Path $bin "signtool.exe"
+          $inf2cat  = Join-Path $bin "inf2cat.exe"
+          $cert = New-SelfSignedCertificate -Type Custom -Subject "CN=EggFilter Test Signing" -KeyUsage DigitalSignature -FriendlyName "EggFilter Test Signing" -CertStoreLocation "Cert:\CurrentUser\My"
+          $pw = ConvertTo-SecureString -String "eggsign" -Force -AsPlainText
+          Export-PfxCertificate -Cert $cert -FilePath cert.pfx -Password $pw | Out-Null
+          Export-Certificate  -Cert $cert -FilePath EggFilter.cer | Out-Null
+          & $signtool sign /f cert.pfx /p eggsign /fd sha256 /a driver\EggFilter.sys
+          if ($LASTEXITCODE -ne 0) { throw "sign sys failed" }
+          if (Test-Path $inf2cat) {
+            & $inf2cat /driver:$PWD\driver /os:10_X64
+            if ($LASTEXITCODE -eq 0) { & $signtool sign /f cert.pfx /p eggsign /fd sha256 /a driver\EggFilter.cat }
+          }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item driver\EggFilter.sys,driver\EggFilter.inf -Destination dist -Force
+          if (Test-Path driver\EggFilter.cat) { Copy-Item driver\EggFilter.cat -Destination dist -Force }
+          Copy-Item user\bin\EggEngine.exe,user\config.json -Destination dist -Force
+          Copy-Item EggFilter.cer -Destination dist -Force
+          Copy-Item tools\install.ps1,tools\uninstall.ps1 -Destination dist -Force
+          Compress-Archive -Path dist\* -DestinationPath EggFilter.zip -Force
+          Get-ChildItem dist | Select-Object Name,Length
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -33,5 +75,7 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.${{ github.run_number }}
-          files: EggFilter.zip
+          tag_name: v1.0.${{ github.run_number }}
+          files: |
+            EggFilter.zip
+            EggFilter.cer
