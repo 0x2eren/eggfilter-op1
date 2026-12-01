@@ -1,4 +1,4 @@
-; EggFilter.inf - device-instance upper filter for OP1 8K Purple Frost
+; EggFilter.inf - device-instance upper filter for the OP1 8K Purple Frost
 [Version]
 Signature="$WINDOWS NT$"
 Class=HIDClass
@@ -7,33 +7,45 @@ Provider=%ProviderString%
 CatalogFile=EggFilter.cat
 DriverVer=11/30/2025,1.0.0.0
 PnpLockdown=1
+
 [DestinationDirs]
 DefaultDestDir=12
+
 [SourceDisksNames]
 1=%DiskName%,,,""
+
 [SourceDisksFiles]
 EggFilter.sys=1,,
+
 [Manufacturer]
 %MfgName%=EggFilter,NTamd64
+
 [EggFilter.NTamd64]
-%DeviceDesc%=EggFilter_Install,HID\\VID_3367&PID_1976&MI_00
+%DeviceDesc%=EggFilter_Install,HID\VID_3367&PID_1976&MI_00
+
 [EggFilter_Install.NT]
 Include=hidclass.inf
 Needs=HIDClass.NT
+KmdfLibraryVersion=1.33
+
 [EggFilter_Install.NT.HW]
 AddReg=EggFilter_HW_AddReg
+
 [EggFilter_HW_AddReg]
 HKR,,UpperFilters,0x00010008,"EggFilter"
+
 [EggFilter_Install.NT.Services]
 Include=hidclass.inf
 Needs=HIDClass.NT.Services
 AddService=EggFilter,0x00000002,EggFilter_Service_Inst
+
 [EggFilter_Service_Inst]
 DisplayName=%ServiceDesc%
 ServiceType=1
 StartType=3
 ErrorControl=1
-ServiceBinary=%12%\\EggFilter.sys
+ServiceBinary=%12%\EggFilter.sys
+
 [Strings]
 ProviderString="EggFilter"
 MfgName="EggFilter"
