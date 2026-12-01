@@ -1,70 +1,70 @@
 name: build
 
 on:
-  push:
-    branches: [ main ]
-  workflow_dispatch:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write
 
 jobs:
-  build:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: Set up MSVC x64
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+      - name: Set up MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
-      - name: Install WDK via NuGet
-        shell: pwsh
-        run: |
-          $v = '10.0.26100.6584'
-          nuget install Microsoft.Windows.SDK.CPP -Version $v -OutputDirectory .wdk -ExcludeVersion
-          nuget install Microsoft.Windows.SDK.CPP.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
-          nuget install Microsoft.Windows.WDK.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
-          $wdf = Get-ChildItem .wdk -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $wdf) { throw 'wdf.h not found in WDK package' }
-          Write-Host ('WDF ' + $wdf.FullName)
-          $kmInc = Split-Path $wdf.FullName
-          "EGG_KM_INC=$kmInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          $kit = (Get-Item $kmInc).Parent.Parent.Parent.FullName
-          "EGG_KIT=$kit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Install WDK via NuGet
+        shell: pwsh
+        run: |
+          $v = '10.0.26100.6584'
+          nuget install Microsoft.Windows.SDK.CPP -Version $v -OutputDirectory .wdk -ExcludeVersion
+          nuget install Microsoft.Windows.SDK.CPP.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
+          nuget install Microsoft.Windows.WDK.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
+          $wdf = Get-ChildItem .wdk -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $wdf) { throw 'wdf.h not found in WDK package' }
+          Write-Host ('WDF ' + $wdf.FullName)
+          $kmInc = Split-Path $wdf.FullName
+          "EGG_KM_INC=$kmInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $kit = (Get-Item $kmInc).Parent.Parent.Parent.FullName
+          "EGG_KIT=$kit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Build driver
-        shell: cmd
-        run: |
-          cl /nologo /W4 /O2 /GF /Gz /Zl /c /FoEggFilter.obj driver\driver.c /I "%EGG_KM_INC%" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\shared" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\ucrt"
-          if errorlevel 1 exit /b 1
-          link /nologo /OUT:driver\EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE EggFilter.obj /LIBPATH:"%EGG_KIT%\Lib\10.0.26100.0\km\x64" wdfdriverentry.lib wdf01000.lib ntoskrnl.lib BufferOverflowK.lib
-          if errorlevel 1 exit /b 1
+      - name: Build driver
+        shell: cmd
+        run: |
+          cl /nologo /W4 /O2 /GF /Gz /Zl /c /FoEggFilter.obj driver\driver.c /I "%EGG_KM_INC%" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\shared" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\ucrt"
+          if errorlevel 1 exit /b 1
+          link /nologo /OUT:driver\EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE EggFilter.obj /LIBPATH:"%EGG_KIT%\Lib\10.0.26100.0\km\x64" wdfdriverentry.lib wdf01000.lib ntoskrnl.lib BufferOverflowK.lib
+          if errorlevel 1 exit /b 1
 
-      - name: Build engine
-        shell: cmd
-        run: |
-          cl /nologo /W3 /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /FeEggEngine.exe user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /I user\src /I driver /link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib gdi32.lib d3d11.lib dxgi.lib setupapi.lib hid.lib ole32.lib
-          if errorlevel 1 exit /b 1
+      - name: Build engine
+        shell: cmd
+        run: |
+          cl /nologo /W3 /O2 /EHsc /std:c++17 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /FeEggEngine.exe user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /I user\src /I driver /link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib gdi32.lib d3d11.lib dxgi.lib setupapi.lib hid.lib ole32.lib
+          if errorlevel 1 exit /b 1
 
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item driver\EggFilter.sys,driver\EggFilter.inf dist\ -Force
-          Copy-Item EggEngine.exe,user\config.json dist\ -Force
-          Copy-Item tools\install.ps1,tools\uninstall.ps1 dist\ -Force
-          Compress-Archive -Path dist\* -DestinationPath EggFilter.zip -Force
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item driver\EggFilter.sys,driver\EggFilter.inf dist\ -Force
+          Copy-Item EggEngine.exe,user\config.json dist\ -Force
+          Copy-Item tools\install.ps1,tools\uninstall.ps1 dist\ -Force
+          Compress-Archive -Path dist\* -DestinationPath EggFilter.zip -Force
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: EggFilter
-          path: EggFilter.zip
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EggFilter
+          path: EggFilter.zip
 
-      - name: Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.28
-          files: EggFilter.zip
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.28
+          files: EggFilter.zip
