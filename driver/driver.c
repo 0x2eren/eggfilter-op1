@@ -1,34 +1,52 @@
-/* EggFilter.sys - KMDF upper filter for the Endgame Gear OP1 8K (3367:1976).
+/* EggFilter.sys - KMDF upper filter for the Endgame Gear OP1 8K (USB 3367:1976).
  *
- * Attaches above the HID collection device (HID\VID_3367&PID_1976&MI_00).
- * The HID class driver issues IOCTL_HID_READ_REPORT as IRP_MJ_INTERNAL_DEVICE_CONTROL;
- * we forward each request down, then patch the returned report bytes in place
- * before completing it upwards. The game therefore receives movement that is
- * byte-for-byte ordinary hardware motion: no LLMHF_INJECTED, no extra HID
- * device, no SendInput.
+ * Binds as an UPPER FILTER on the HID collection device
+ * (HID\VID_3367&PID_1976&MI_00), so it sits between hidclass.sys and the
+ * HID transport. Every IOCTL_HID_READ_REPORT the class driver issues is
+ * forwarded down, and the report bytes that come back are patched in place
+ * before the request is completed upwards. hidclass then parses an ordinary
+ * report, Raw Input delivers ordinary movement, and the game sees nothing
+ * but physical mouse motion: no LLMHF_INJECTED, no extra HID device, no
+ * SendInput, no hooks in the game process.
  */
 #include <ntddk.h>
 #include <wdf.h>
 #include "ioctl.h"
 
-#define EGG_POOL_TAG 'ggEE'
+#ifndef IOCTL_HID_READ_REPORT
+#define IOCTL_HID_READ_REPORT  CTL_CODE(FILE_DEVICE_KEYBOARD, 0x0001, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
+#ifndef IOCTL_HID_GET_COLLECTION_INFORMATION
+#define IOCTL_HID_GET_COLLECTION_INFORMATION  CTL_CODE(FILE_DEVICE_KEYBOARD, 0x0004, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#endif
 
 typedef struct _EGG_CONTEXT {
-    EGG_STATE   state;
-    KSPIN_LOCK  lock;
-    ULONG64     last_shot;
-    ULONG       shot_index;
-    WDFDEVICE   device;
+    EGG_STATE    state;
+    KSPIN_LOCK   lock;
+    ULONG64      last_shot;
+    ULONG        shot_index;
+    WDFDEVICE    device;
 } EGG_CONTEXT, *PEGG_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(EGG_CONTEXT, EggGetContext)
 
 static const GUID EggIfaceGuid = EGG_IFACE_GUID;
 
-/* ---------------------------------------------------------------- helpers */
+/* --------------------------------------------------------------- helpers */
 
-static LONG EggAbsL(LONG v) { return v < 0 ? -v : v; }
+static LONG EggAbsL(LONG v)
+{
+    return (v < 0) ? -v : v;
+}
 
+static SHORT EggClamp16(LONG v)
+{
+    if (v >  32767) return  32767;
+    if (v < -32768) return -32768;
+    return (SHORT)v;
+}
+
+/* Turn a float step into an integer count step, honouring min/max/rounding. */
 static LONG EggStep(float v, float lo, float hi)
 {
     LONG r;
@@ -40,17 +58,12 @@ static LONG EggStep(float v, float lo, float hi)
 
     if (r > 0 && r < (LONG)lo) r =  (LONG)lo;
     if (r < 0 && r > -(LONG)lo) r = -(LONG)lo;
+
     return r;
 }
 
-static SHORT EggClamp16(LONG v)
-{
-    if (v >  32767) return  32767;
-    if (v < -32768) return -32768;
-    return (SHORT)v;
-}
-
-/* Consume one slice of the pending aim error. Values are already mouse counts. */
+/* Take one slice off the pending aim error.  Values arrive already converted
+ * from screen pixels to mouse counts by the user-mode engine. */
 static VOID EggConsumeAim(PEGG_CONTEXT ctx, LONG *ox, LONG *oy)
 {
     float fx, fy;
@@ -81,7 +94,7 @@ static VOID EggConsumeAim(PEGG_CONTEXT ctx, LONG *ox, LONG *oy)
     *oy = sy;
 }
 
-/* One recoil-table entry per rcs_interval_ms while the primary button is held. */
+/* Advance one recoil-table entry per rcs_interval_ms while LMB is held. */
 static VOID EggRecoil(PEGG_CONTEXT ctx, UCHAR buttons, LONG *ox, LONG *oy)
 {
     ULONG64 now, interval;
@@ -89,20 +102,21 @@ static VOID EggRecoil(PEGG_CONTEXT ctx, UCHAR buttons, LONG *ox, LONG *oy)
     *ox = 0;
     *oy = 0;
 
-    if (!(buttons & 0x01)) {
+    if ((buttons & 0x01) == 0) {
         ctx->shot_index = 0;
         ctx->last_shot  = 0;
         return;
     }
     if (!ctx->state.rcs_enabled || ctx->state.rcs_shots == 0) return;
 
-    now = KeQueryInterruptTime();
+    now      = KeQueryInterruptTime();
     interval = (ULONG64)(ctx->state.rcs_interval_ms * 10000.0f);
     if (interval < 10000) interval = 10000;
 
     if (ctx->last_shot != 0 && (now - ctx->last_shot) < interval) return;
 
     ctx->last_shot = now;
+
     if (ctx->shot_index >= ctx->state.rcs_shots) {
         ctx->shot_index = 0;
         return;
@@ -113,17 +127,18 @@ static VOID EggRecoil(PEGG_CONTEXT ctx, UCHAR buttons, LONG *ox, LONG *oy)
     ctx->shot_index++;
 }
 
-/* Patch one raw HID input report. Returns TRUE when the bytes changed. */
+/* Patch one raw HID input report in place. */
 static BOOLEAN EggPatchReport(PEGG_CONTEXT ctx, PUCHAR buf, SIZE_T len)
 {
-    LONG  ax = 0, ay = 0, rx = 0, ry = 0;
-    LONG  x, y;
-    SHORT nx, ny;
-    UCHAR btn;
-    KIRQL old;
+    LONG    ax = 0, ay = 0, rx = 0, ry = 0;
+    LONG    x, y;
+    SHORT   nx, ny;
+    UCHAR   btn;
+    KIRQL   old;
     BOOLEAN changed = FALSE;
 
     if (len < 5) return FALSE;
+    if (ctx->state.x_off == 0 && ctx->state.y_off == 0) return FALSE;
     if ((SIZE_T)ctx->state.x_off + 2 > len) return FALSE;
     if ((SIZE_T)ctx->state.y_off + 2 > len) return FALSE;
     if ((SIZE_T)ctx->state.btn_off >= len) return FALSE;
@@ -155,8 +170,8 @@ static BOOLEAN EggPatchReport(PEGG_CONTEXT ctx, PUCHAR buf, SIZE_T len)
         buf[ctx->state.y_off]     = (UCHAR)(ny & 0xFF);
         buf[ctx->state.y_off + 1] = (UCHAR)((ny >> 8) & 0xFF);
 
-        ctx->state.last_applied_x = ax;
-        ctx->state.last_applied_y = ay;
+        ctx->state.last_applied_x  = ax;
+        ctx->state.last_applied_y  = ay;
         ctx->state.reports_modified++;
         changed = TRUE;
     }
@@ -165,20 +180,20 @@ static BOOLEAN EggPatchReport(PEGG_CONTEXT ctx, PUCHAR buf, SIZE_T len)
     return changed;
 }
 
-/* -------------------------------------------------- filter request plumbing */
+/* ------------------------------------------------- request forwarding path */
 
 static VOID EggForwardComplete(WDFREQUEST Request, WDFREQUEST Target,
                                WDFREQUESTCOMPLETION_PARAMS *Params, WDFCONTEXT Ctx)
 {
-    PEGG_CONTEXT ctx = (PEGG_CONTEXT)Ctx;
-    NTSTATUS status = Params->IoStatus.Status;
-    size_t   info   = (size_t)Params->IoStatus.Information;
-    WDFMEMORY mem;
-    PVOID buf;
+    PEGG_CONTEXT ctx    = (PEGG_CONTEXT)Ctx;
+    NTSTATUS     status = Params->IoStatus.Status;
+    size_t       info   = (size_t)Params->IoStatus.Information;
+    WDFMEMORY    mem;
+    PVOID        buf;
 
     UNREFERENCED_PARAMETER(Target);
 
-    if (NT_SUCCESS(status) && info > 0 &&
+    if (NT_SUCCESS(status) && info >= 5 &&
         NT_SUCCESS(WdfRequestRetrieveOutputMemory(Request, &mem))) {
         buf = WdfMemoryGetBuffer(mem, NULL);
         if (buf) EggPatchReport(ctx, (PUCHAR)buf, info);
@@ -187,33 +202,33 @@ static VOID EggForwardComplete(WDFREQUEST Request, WDFREQUEST Target,
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
-static VOID EggSendDown(PEGG_CONTEXT ctx, WDFREQUEST Request)
+static VOID EggSendDown(PEGG_CONTEXT ctx, WDFDEVICE dev, WDFREQUEST Request)
 {
-    WDFDEVICE dev = WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request));
-
     WdfRequestFormatRequestUsingCurrentType(Request);
     WdfRequestSetCompletionRoutine(Request, EggForwardComplete, ctx);
 
-    if (!WdfRequestSend(Request, WdfDeviceWdmGetLowerDeviceObject(dev), WDF_NO_SEND_OPTIONS))
+    if (!WdfRequestSend(Request, WdfDeviceWdmGetAttachedDevice(dev), WDF_NO_SEND_OPTIONS))
         WdfRequestComplete(Request, WdfRequestGetStatus(Request));
 }
 
 static VOID EggRead(WDFQUEUE Queue, WDFREQUEST Request, size_t Length)
 {
+    WDFDEVICE dev = WdfIoQueueGetDevice(Queue);
+
     UNREFERENCED_PARAMETER(Length);
-    EggSendDown(EggGetContext(WdfIoQueueGetDevice(Queue)), Request);
+    EggSendDown(EggGetContext(dev), dev, Request);
 }
 
 static VOID EggInternalDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
                                      size_t OutLen, size_t InLen, ULONG Code)
 {
+    WDFDEVICE dev = WdfIoQueueGetDevice(Queue);
+
     UNREFERENCED_PARAMETER(OutLen);
     UNREFERENCED_PARAMETER(InLen);
+    UNREFERENCED_PARAMETER(Code);
 
-    if (Code == IOCTL_HID_READ_REPORT)
-        EggSendDown(EggGetContext(WdfIoQueueGetDevice(Queue)), Request);
-    else
-        EggSendDown(EggGetContext(WdfIoQueueGetDevice(Queue)), Request);
+    EggSendDown(EggGetContext(dev), dev, Request);
 }
 
 /* --------------------------------------------------------- control device */
@@ -221,18 +236,17 @@ static VOID EggInternalDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 static VOID EggControlIo(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen,
                          size_t InLen, ULONG Code)
 {
-    PEGG_CONTEXT ctx = EggGetContext(WdfIoQueueGetDevice(Queue));
-    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
-    size_t   info   = 0;
+    PEGG_CONTEXT ctx    = EggGetContext(WdfIoQueueGetDevice(Queue));
+    NTSTATUS     status = STATUS_INVALID_DEVICE_REQUEST;
+    size_t       info   = 0;
 
     UNREFERENCED_PARAMETER(OutLen);
     UNREFERENCED_PARAMETER(InLen);
 
-    switch (Code) {
-    case EGG_IOCTL_SET_STATE: {
+    if (Code == EGG_IOCTL_SET_STATE) {
         WDFMEMORY mem;
         PEGG_STATE in;
-        size_t sz;
+        size_t     sz;
 
         if (NT_SUCCESS(WdfRequestRetrieveInputMemory(Request, &mem))) {
             in = (PEGG_STATE)WdfMemoryGetBuffer(mem, &sz);
@@ -243,6 +257,7 @@ static VOID EggControlIo(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen,
                 if (shots > EGG_MAX_SHOTS) shots = EGG_MAX_SHOTS;
 
                 KeAcquireSpinLock(&ctx->lock, &old);
+
                 ctx->state.aim_px_x        = in->aim_px_x;
                 ctx->state.aim_px_y        = in->aim_px_y;
                 ctx->state.aim_speed       = in->aim_speed;
@@ -255,71 +270,49 @@ static VOID EggControlIo(WDFQUEUE Queue, WDFREQUEST Request, size_t OutLen,
                 ctx->state.rcs_scale       = in->rcs_scale;
                 ctx->state.rcs_interval_ms = in->rcs_interval_ms;
                 ctx->state.rcs_shots       = shots;
-                RtlCopyMemory(ctx->state.rcs_table, in->rcs_table,
-                              sizeof(EGG_SHOT) * shots);
-                ctx->state.report_id = in->report_id;
-                ctx->state.btn_off   = in->btn_off;
-                ctx->state.x_off     = in->x_off;
-                ctx->state.y_off     = in->y_off;
-                ctx->state.invert_x  = in->invert_x;
-                ctx->state.invert_y  = in->invert_y;
-                ctx->state.seq       = in->seq;
+                RtlCopyMemory(ctx->state.rcs_table, in->rcs_table, sizeof(EGG_SHOT) * shots);
+                ctx->state.report_id       = in->report_id;
+                ctx->state.btn_off         = in->btn_off;
+                ctx->state.x_off           = in->x_off;
+                ctx->state.y_off           = in->y_off;
+                ctx->state.invert_x        = in->invert_x;
+                ctx->state.invert_y        = in->invert_y;
+                ctx->state.seq             = in->seq;
+
                 KeReleaseSpinLock(&ctx->lock, old);
                 status = STATUS_SUCCESS;
             }
         }
-        break;
-    }
-    case EGG_IOCTL_GET_STATS: {
+    } else if (Code == EGG_IOCTL_GET_STATS) {
         WDFMEMORY mem;
         PEGG_STATE out;
-        size_t sz;
+        size_t     sz;
 
         if (NT_SUCCESS(WdfRequestRetrieveOutputMemory(Request, &mem))) {
             out = (PEGG_STATE)WdfMemoryGetBuffer(mem, &sz);
             if (out && sz >= sizeof(EGG_STATE)) {
                 KIRQL old;
+
                 KeAcquireSpinLock(&ctx->lock, &old);
                 RtlCopyMemory(out, &ctx->state, sizeof(EGG_STATE));
                 KeReleaseSpinLock(&ctx->lock, old);
+
                 info   = sizeof(EGG_STATE);
                 status = STATUS_SUCCESS;
             }
         }
-        break;
-    }
-    case EGG_IOCTL_PING:
+    } else if (Code == EGG_IOCTL_PING) {
         status = STATUS_SUCCESS;
-        break;
     }
 
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
-/* ------------------------------------------------------------- lifecycle */
+/* --------------------------------------------------------------- lifecycle */
 
-static NTSTATUS EggDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
+static VOID EggStateDefaults(PEGG_CONTEXT ctx)
 {
-    WDF_OBJECT_ATTRIBUTES attrs;
-    WDF_IO_QUEUE_CONFIG   qcfg;
-    WDFDEVICE   device;
-    PEGG_CONTEXT ctx;
-    WDFQUEUE    queue;
-    NTSTATUS    status;
-
-    UNREFERENCED_PARAMETER(Driver);
-
-    WdfFdoInitSetFilter(DeviceInit);
-    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
-
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, EGG_CONTEXT);
-    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
-    if (!NT_SUCCESS(status)) return status;
-
-    ctx = EggGetContext(device);
-    RtlZeroMemory(ctx, sizeof(*ctx) - sizeof(ctx->device));
-    KeInitializeSpinLock(&ctx->lock);
-    ctx->device    = device;
+    RtlZeroMemory(&ctx->state, sizeof(ctx->state));
     ctx->state.magic           = EGG_STATE_MAGIC;
     ctx->state.aim_speed       = 0.020f;
     ctx->state.aim_min_step    = 1.0f;
@@ -330,13 +323,37 @@ static NTSTATUS EggDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->state.btn_off         = 0;
     ctx->state.x_off           = 1;
     ctx->state.y_off           = 3;
+}
+
+static NTSTATUS EggDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
+{
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_IO_QUEUE_CONFIG   qcfg;
+    WDFDEVICE             device;
+    PEGG_CONTEXT          ctx;
+    NTSTATUS              status;
+
+    UNREFERENCED_PARAMETER(Driver);
+
+    WdfFdoInitSetFilter(DeviceInit);
+    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, EGG_CONTEXT);
+
+    status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
+    if (!NT_SUCCESS(status)) return status;
+
+    ctx = EggGetContext(device);
+    RtlZeroMemory(ctx, sizeof(*ctx));
+    KeInitializeSpinLock(&ctx->lock);
+    ctx->device = device;
+    EggStateDefaults(ctx);
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
     qcfg.EvtIoInternalDeviceControl = EggInternalDeviceControl;
     qcfg.EvtIoRead                  = EggRead;
 
-    status = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &queue);
-    return status;
+    return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
 }
 
 static VOID EggControlCleanup(WDFOBJECT Object)
@@ -346,14 +363,14 @@ static VOID EggControlCleanup(WDFOBJECT Object)
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
-    WDF_DRIVER_CONFIG    config;
+    WDF_DRIVER_CONFIG     config;
     WDF_OBJECT_ATTRIBUTES attrs;
-    PWDFDEVICE_INIT      init;
-    WDFDEVICE            control;
-    PEGG_CONTEXT         ctx;
-    WDF_IO_QUEUE_CONFIG  qcfg;
-    WDFDRIVER            driver;
-    NTSTATUS             status;
+    WDF_IO_QUEUE_CONFIG   qcfg;
+    PWDFDEVICE_INIT       init;
+    WDFDEVICE             control;
+    WDFDRIVER             driver;
+    PEGG_CONTEXT          ctx;
+    NTSTATUS              status;
     DECLARE_CONST_UNICODE_STRING(devName, EGG_DEVICE_NAME);
     DECLARE_CONST_UNICODE_STRING(symLink, EGG_WIN32_NAME);
 
@@ -364,31 +381,30 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     if (!NT_SUCCESS(status)) return status;
 
     init = WdfControlDeviceInitAllocate(driver, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
-    if (!init) return STATUS_INSUFFICIENT_RESOURCES;
+    if (init == NULL) return STATUS_INSUFFICIENT_RESOURCES;
 
     WdfDeviceInitSetIoType(init, WdfDeviceIoBuffered);
+
     status = WdfDeviceInitAssignName(init, &devName);
-    if (!NT_SUCCESS(status)) { WdfDeviceInitFree(init); return status; }
+    if (!NT_SUCCESS(status)) {
+        WdfDeviceInitFree(init);
+        return status;
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, EGG_CONTEXT);
     attrs.EvtCleanupCallback = EggControlCleanup;
 
     status = WdfDeviceCreate(&init, &attrs, &control);
-    if (!NT_SUCCESS(status)) { WdfDeviceInitFree(init); return status; }
+    if (!NT_SUCCESS(status)) {
+        WdfDeviceInitFree(init);
+        return status;
+    }
 
     ctx = EggGetContext(control);
-    RtlZeroMemory(ctx, sizeof(*ctx) - sizeof(ctx->device));
+    RtlZeroMemory(ctx, sizeof(*ctx));
     KeInitializeSpinLock(&ctx->lock);
-    ctx->device    = control;
-    ctx->state.magic           = EGG_STATE_MAGIC;
-    ctx->state.aim_speed       = 0.020f;
-    ctx->state.aim_min_step    = 1.0f;
-    ctx->state.aim_max_step    = 450.0f;
-    ctx->state.aim_deadzone_px = 3.0f;
-    ctx->state.rcs_scale       = 0.90f;
-    ctx->state.rcs_interval_ms = 100.0f;
-    ctx->state.x_off           = 1;
-    ctx->state.y_off           = 3;
+    ctx->device = control;
+    EggStateDefaults(ctx);
 
     status = WdfDeviceCreateSymbolicLink(control, &symLink);
     if (!NT_SUCCESS(status)) return status;
@@ -398,6 +414,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);
     qcfg.EvtIoDeviceControl = EggControlIo;
+
     status = WdfIoQueueCreate(control, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) return status;
 
