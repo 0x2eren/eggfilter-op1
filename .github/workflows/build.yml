@@ -26,20 +26,30 @@ jobs:
           nuget install Microsoft.Windows.SDK.CPP -Version $v -OutputDirectory .wdk -ExcludeVersion
           nuget install Microsoft.Windows.SDK.CPP.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
           nuget install Microsoft.Windows.WDK.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
+          $nt = Get-ChildItem .wdk -Recurse -Filter ntddk.h -ErrorAction SilentlyContinue | Select-Object -First 1
           $wdf = Get-ChildItem .wdk -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          $wdfLib = Get-ChildItem .wdk -Recurse -Filter wdfdriverentry.lib -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $nt) { throw 'ntddk.h not found in WDK package' }
           if (-not $wdf) { throw 'wdf.h not found in WDK package' }
+          if (-not $wdfLib) { throw 'wdfdriverentry.lib not found in WDK package' }
+          Write-Host ('NTDDK ' + $nt.FullName)
           Write-Host ('WDF ' + $wdf.FullName)
-          $kmInc = Split-Path $wdf.FullName
-          "EGG_KM_INC=$kmInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host ('WDFLIB ' + $wdfLib.FullName)
+          $kmInc = Split-Path $nt.FullName
+          $wdfInc = Split-Path $wdf.FullName
+          $wdfLibDir = Split-Path $wdfLib.FullName
           $kit = (Get-Item $kmInc).Parent.Parent.Parent.FullName
+          "EGG_KM_INC=$kmInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EGG_WDF_INC=$wdfInc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EGG_WDF_LIB=$wdfLibDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "EGG_KIT=$kit" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build driver
         shell: cmd
         run: |
-          cl /nologo /W4 /O2 /GF /Gz /Zl /c /FoEggFilter.obj driver\driver.c /I "%EGG_KM_INC%" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\shared" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\ucrt"
+          cl /nologo /W4 /O2 /GF /Gz /Zl /c /FoEggFilter.obj driver\driver.c /I "%EGG_KM_INC%" /I "%EGG_WDF_INC%" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\shared" /I ".wdk\Microsoft.Windows.SDK.CPP\Include\10.0.26100.0\ucrt"
           if errorlevel 1 exit /b 1
-          link /nologo /OUT:driver\EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE EggFilter.obj /LIBPATH:"%EGG_KIT%\Lib\10.0.26100.0\km\x64" wdfdriverentry.lib wdf01000.lib ntoskrnl.lib BufferOverflowK.lib
+          link /nologo /OUT:driver\EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE EggFilter.obj /LIBPATH:"%EGG_KIT%\Lib\10.0.26100.0\km\x64" /LIBPATH:"%EGG_WDF_LIB%" wdfdriverentry.lib wdf01000.lib ntoskrnl.lib BufferOverflowK.lib
           if errorlevel 1 exit /b 1
 
       - name: Build engine
@@ -66,5 +76,5 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.28
+          tag_name: v1.30
           files: EggFilter.zip
