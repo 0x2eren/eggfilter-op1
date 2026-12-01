@@ -19,116 +19,35 @@ jobs:
         with:
           arch: x64
 
-      - name: Locate WDK
+      - name: Probe kits
         shell: pwsh
         run: |
-          $roots = @('C:\Program Files (x86)\Windows Kits\10\Include','C:\Program Files\Windows Kits\10\Include')
-          $wdf = $null
-          foreach ($r in $roots) {
-            if (Test-Path $r) {
-              $wdf = Get-ChildItem $r -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'km' } | Select-Object -First 1
-              if ($wdf) { break }
+          Write-Host '--- Include roots ---'
+          foreach ($r in @('C:\Program Files (x86)\Windows Kits','C:\Program Files\Windows Kits')) {
+            Write-Host ('ROOT ' + $r + ' exists=' + (Test-Path $r))
+            if (Test-Path (Join-Path $r '10\Include')) {
+              Get-ChildItem (Join-Path $r '10\Include') -Directory | ForEach-Object { Write-Host ('  INC ' + $_.Name + ' => ' + ((Get-ChildItem $_.FullName -Directory | Select-Object -ExpandProperty Name) -join ',')) }
+            }
+            if (Test-Path (Join-Path $r '10\Lib')) {
+              Get-ChildItem (Join-Path $r '10\Lib') -Directory | ForEach-Object { Write-Host ('  LIB ' + $_.Name + ' => ' + ((Get-ChildItem $_.FullName -Directory | Select-Object -ExpandProperty Name) -join ',')) }
+            }
+            if (Test-Path (Join-Path $r '10\bin')) {
+              Get-ChildItem (Join-Path $r '10\bin') -Directory | ForEach-Object { Write-Host ('  BIN ' + $_.Name) }
             }
           }
-          if (-not $wdf) { throw 'wdf.h not found' }
-          $incKm = $wdf.Directory.FullName
-          $incRoot = $wdf.Directory.Parent.FullName
-          $sdkv = $wdf.Directory.Parent.Name
-          $kit = $wdf.Directory.Parent.Parent.Parent.FullName
-          $kmLib = Join-Path $kit ('Lib\' + $sdkv + '\km\x64')
-          if (-not (Test-Path (Join-Path $kmLib 'wdfdriverentry.lib'))) { throw ('wdfdriverentry.lib missing at ' + $kmLib) }
-          $ucLib = Join-Path $kit ('Lib\' + $sdkv + '\ucrt\x64')
-          $bin = Join-Path $kit ('bin\' + $sdkv + '\x64')
-          if (-not (Test-Path (Join-Path $bin 'signtool.exe'))) {
-            $c = Get-ChildItem (Join-Path $kit 'bin') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'x64\signtool.exe') } | Sort-Object Name -Descending | Select-Object -First 1
-            if ($c) { $bin = Join-Path $c.FullName 'x64' }
-          }
-          Write-Host ('kit=' + $kit + ' sdkv=' + $sdkv + ' bin=' + $bin)
-          'EGG_INC_KM=' + $incKm | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          'EGG_INC_SHARED=' + (Join-Path $incRoot 'shared') | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          'EGG_INC_UCRT=' + (Join-Path $incRoot 'ucrt') | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          'EGG_LIB_KM=' + $kmLib | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          'EGG_LIB_UCRT=' + $ucLib | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          'EGG_BIN=' + $bin | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host '--- wdf.h search ---'
+          $hits = Get-ChildItem 'C:\Program Files\Windows Kits','C:\Program Files (x86)\Windows Kits' -Recurse -Filter 'wdf.h' -ErrorAction SilentlyContinue | Select-Object -First 5 -ExpandProperty FullName
+          if ($hits) { $hits | ForEach-Object { Write-Host ('HIT ' + $_) } } else { Write-Host 'NO WDF.H ANYWHERE' }
 
-      - name: Build driver
-        shell: cmd
-        run: |
-          cd driver
-          cl /nologo /W3 /O2 /Zl /D_AMD64_ /DAMD64 /DWIN64 /D_WIN64 /D_KERNEL_MODE /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /c /FoEggFilter.obj driver.c /I "%EGG_INC_KM%" /I "%EGG_INC_SHARED%" /I "%EGG_INC_UCRT%"
-          if errorlevel 1 exit /b 1
-          link /nologo /OUT:EggFilter.sys /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:FxDriverEntry /INTEGRITYCHECK /MACHINE:X64 /RELEASE /LIBPATH:"%EGG_LIB_KM%" /LIBPATH:"%EGG_LIB_UCRT%" EggFilter.obj wdfdriverentry.lib wdf01000.lib ntoskrnl.lib BufferOverflowK.lib
-          if errorlevel 1 exit /b 1
-          cd ..
-          dir driver\EggFilter.sys
-
-      - name: Build engine
-        shell: cmd
-        run: |
-          if not exist user\bin mkdir user\bin
-          cl /nologo /W3 /O2 /EHsc /std:c++17 /MD /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Feuser\bin\EggEngine.exe user\src\main.cpp user\src\engine.cpp user\src\bridge.cpp user\src\detect_color.cpp /I user\src /I driver /link /SUBSYSTEM:WINDOWS kernel32.lib user32.lib gdi32.lib d3d11.lib dxgi.lib setupapi.lib hid.lib ole32.lib winmm.lib
-          if errorlevel 1 exit /b 1
-          dir user\bin\EggEngine.exe
-
-      - name: Sign driver
+      - name: Install WDK via NuGet
         shell: pwsh
         run: |
-          $signtool = Join-Path $env:EGG_BIN 'signtool.exe'
-          $inf2cat  = Join-Path $env:EGG_BIN 'inf2cat.exe'
-          if (-not (Test-Path $signtool)) { throw 'signtool.exe missing' }
-          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=EggFilter Test Signing' -KeyUsage DigitalSignature -FriendlyName 'EggFilter Test Signing' -CertStoreLocation 'Cert:\CurrentUser\My'
-          $pw = ConvertTo-SecureString -String 'eggsign' -Force -AsPlainText
-          Export-PfxCertificate -Cert $cert -FilePath cert.pfx -Password $pw | Out-Null
-          Export-Certificate  -Cert $cert -FilePath EggFilter.cer | Out-Null
-          & $signtool sign /f cert.pfx /p eggsign /fd sha256 /a driver\EggFilter.sys
-          if ($LASTEXITCODE -ne 0) { throw 'signtool sign sys failed' }
-          Copy-Item EggFilter.cer driver\EggFilter.cer -Force
-          if (Test-Path $inf2cat) {
-            & $inf2cat /driver:("" + $PWD.Path + "\driver") /os:10_X64
-            if ($LASTEXITCODE -eq 0 -and (Test-Path driver\EggFilter.cat)) {
-              & $signtool sign /f cert.pfx /p eggsign /fd sha256 /a driver\EggFilter.cat
-              Copy-Item EggFilter.cer driver\EggFilter.cer -Force
-            }
-          }
-          Remove-Item driver\EggFilter.cer -Force -ErrorAction SilentlyContinue
+          $v = '10.0.26100.6584'
+          nuget install Microsoft.Windows.SDK.CPP -Version $v -OutputDirectory .wdk -ExcludeVersion
+          nuget install Microsoft.Windows.SDK.CPP.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
+          nuget install Microsoft.Windows.WDK.x64 -Version $v -OutputDirectory .wdk -ExcludeVersion
+          Get-ChildItem .wdk -Directory | ForEach-Object { Write-Host ('PKG ' + $_.Name) }
+          Get-ChildItem .wdk -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Select-Object -First 3 -ExpandProperty FullName | ForEach-Object { Write-Host ('WDF ' + $_) }
 
-      - name: Package
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item driver\EggFilter.sys -Destination dist -Force
-          Copy-Item driver\EggFilter.inf -Destination dist -Force
-          if (Test-Path driver\EggFilter.cat) { Copy-Item driver\EggFilter.cat -Destination dist -Force }
-          Copy-Item user\bin\EggEngine.exe -Destination dist -Force
-          Copy-Item user\config.json -Destination dist -Force
-          Copy-Item EggFilter.cer -Destination dist -Force
-          Copy-Item tools\install.ps1 -Destination dist -Force
-          Copy-Item tools\uninstall.ps1 -Destination dist -Force
-          Copy-Item README.md -Destination dist -Force
-          Compress-Archive -Path dist\* -DestinationPath EggFilter.zip -Force
-          Get-ChildItem dist | Select-Object Name, Length | Format-Table -AutoSize
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: EggFilter
-          path: EggFilter.zip
-          if-no-files-found: error
-
-      - name: Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: EggFilter v1.0.${{ github.run_number }}
-          body: |
-            Built from ${{ github.sha }}
-
-            Unzip anywhere, then right-click install.ps1 -> Run with PowerShell as Administrator.
-            Replug the mouse, then run EggEngine.exe.
-
-            Hotkeys: F1 aim on/off, F2 recoil on/off, F3 reload config.json, END quit.
-          files: |
-            EggFilter.zip
-            EggFilter.cer
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Done
+        run: echo probe finished
