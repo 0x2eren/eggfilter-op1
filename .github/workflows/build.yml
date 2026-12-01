@@ -120,8 +120,8 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0. ${{ github.run_number }}
-          name: EggFilter v1.0. ${{ github.run_number }}
+          tag_name: v1.0.${{ github.run_number }}
+          name: EggFilter v1.0.${{ github.run_number }}
           body: |
             Built from  ${{ github.sha }}
 
