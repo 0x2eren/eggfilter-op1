@@ -22,36 +22,34 @@ jobs:
       - name: Locate WDK
         shell: pwsh
         run: |
-          $roots = @("C:\Program Files (x86)\Windows Kits\10\Include","C:\Program Files\Windows Kits\10\Include")
+          $roots = @('C:\Program Files (x86)\Windows Kits\10\Include','C:\Program Files\Windows Kits\10\Include')
           $wdf = $null
           foreach ($r in $roots) {
             if (Test-Path $r) {
-              $wdf = Get-ChildItem $r -Recurse -Filter wdf.h -ErrorAction SilentlyContinue |
-                     Where-Object { $_.Directory.Name -eq "km" } | Select-Object -First 1
+              $wdf = Get-ChildItem $r -Recurse -Filter wdf.h -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -eq 'km' } | Select-Object -First 1
               if ($wdf) { break }
             }
           }
-          if (-not $wdf) { throw "wdf.h not found" }
-          $incKm  = $wdf.Directory.FullName
+          if (-not $wdf) { throw 'wdf.h not found' }
+          $incKm = $wdf.Directory.FullName
           $incRoot = $wdf.Directory.Parent.FullName
-          $sdkv   = $wdf.Directory.Parent.Name
-          $kit    = $wdf.Directory.Parent.Parent.Parent.FullName
-          $kmLib  = Join-Path $kit "Lib\$sdkv\km\x64"
-          if (-not (Test-Path (Join-Path $kmLib "wdfdriverentry.lib"))) { throw "wdfdriverentry.lib missing at $kmLib" }
-          $bin = Join-Path $kit "bin\$sdkv\x64"
-          if (-not (Test-Path (Join-Path $bin "signtool.exe"))) {
-            $c = Get-ChildItem (Join-Path $kit "bin") -Directory -ErrorAction SilentlyContinue |
-                 Where-Object { Test-Path (Join-Path $_.FullName "x64\signtool.exe") } |
-                 Sort-Object Name -Descending | Select-Object -First 1
-            if ($c) { $bin = Join-Path $c.FullName "x64" }
+          $sdkv = $wdf.Directory.Parent.Name
+          $kit = $wdf.Directory.Parent.Parent.Parent.FullName
+          $kmLib = Join-Path $kit ('Lib\' + $sdkv + '\km\x64')
+          if (-not (Test-Path (Join-Path $kmLib 'wdfdriverentry.lib'))) { throw ('wdfdriverentry.lib missing at ' + $kmLib) }
+          $ucLib = Join-Path $kit ('Lib\' + $sdkv + '\ucrt\x64')
+          $bin = Join-Path $kit ('bin\' + $sdkv + '\x64')
+          if (-not (Test-Path (Join-Path $bin 'signtool.exe'))) {
+            $c = Get-ChildItem (Join-Path $kit 'bin') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'x64\signtool.exe') } | Sort-Object Name -Descending | Select-Object -First 1
+            if ($c) { $bin = Join-Path $c.FullName 'x64' }
           }
-          Write-Host "kit=$kit sdkv=$sdkv bin=$bin"
-          "EGG_INC_KM=$incKm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_INC_SHARED=$(Join-Path $incRoot 'shared')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_INC_UCRT=$(Join-Path $incRoot 'ucrt')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_LIB_KM=$kmLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_LIB_UCRT=$(Join-Path $kit "Lib\$sdkv\ucrt\x64")" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "EGG_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host ('kit=' + $kit + ' sdkv=' + $sdkv + ' bin=' + $bin)
+          'EGG_INC_KM=' + $incKm | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          'EGG_INC_SHARED=' + (Join-Path $incRoot 'shared') | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          'EGG_INC_UCRT=' + (Join-Path $incRoot 'ucrt') | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          'EGG_LIB_KM=' + $kmLib | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          'EGG_LIB_UCRT=' + $ucLib | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          'EGG_BIN=' + $bin | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build driver
         shell: cmd
@@ -75,18 +73,18 @@ jobs:
       - name: Sign driver
         shell: pwsh
         run: |
-          $signtool = Join-Path $env:EGG_BIN "signtool.exe"
-          $inf2cat  = Join-Path $env:EGG_BIN "inf2cat.exe"
-          if (-not (Test-Path $signtool)) { throw "signtool.exe missing" }
-          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=EggFilter Test Signing" -KeyUsage DigitalSignature -FriendlyName "EggFilter Test Signing" -CertStoreLocation "Cert:\CurrentUser\My"
-          $pw = ConvertTo-SecureString -String "eggsign" -Force -AsPlainText
+          $signtool = Join-Path $env:EGG_BIN 'signtool.exe'
+          $inf2cat  = Join-Path $env:EGG_BIN 'inf2cat.exe'
+          if (-not (Test-Path $signtool)) { throw 'signtool.exe missing' }
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=EggFilter Test Signing' -KeyUsage DigitalSignature -FriendlyName 'EggFilter Test Signing' -CertStoreLocation 'Cert:\CurrentUser\My'
+          $pw = ConvertTo-SecureString -String 'eggsign' -Force -AsPlainText
           Export-PfxCertificate -Cert $cert -FilePath cert.pfx -Password $pw | Out-Null
           Export-Certificate  -Cert $cert -FilePath EggFilter.cer | Out-Null
           & $signtool sign /f cert.pfx /p eggsign /fd sha256 /a driver\EggFilter.sys
-          if ($LASTEXITCODE -ne 0) { throw "signtool sign sys failed" }
+          if ($LASTEXITCODE -ne 0) { throw 'signtool sign sys failed' }
           Copy-Item EggFilter.cer driver\EggFilter.cer -Force
           if (Test-Path $inf2cat) {
-            & $inf2cat /driver:"$PWD\driver" /os:10_X64
+            & $inf2cat /driver:("" + $PWD.Path + "\driver") /os:10_X64
             if ($LASTEXITCODE -eq 0 -and (Test-Path driver\EggFilter.cat)) {
               & $signtool sign /f cert.pfx /p eggsign /fd sha256 /a driver\EggFilter.cat
               Copy-Item EggFilter.cer driver\EggFilter.cer -Force
@@ -123,7 +121,7 @@ jobs:
           tag_name: v1.0.${{ github.run_number }}
           name: EggFilter v1.0.${{ github.run_number }}
           body: |
-            Built from  ${{ github.sha }}
+            Built from ${{ github.sha }}
 
             Unzip anywhere, then right-click install.ps1 -> Run with PowerShell as Administrator.
             Replug the mouse, then run EggEngine.exe.
@@ -133,4 +131,4 @@ jobs:
             EggFilter.zip
             EggFilter.cer
         env:
-          GITHUB_TOKEN:  ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
