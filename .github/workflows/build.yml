@@ -137,10 +137,10 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.$github.run_number
-          name: EggFilter v1.0.$github.run_number
+          tag_name: v1.0.${{ github.run_number }}
+          name: EggFilter v1.0.${{ github.run_number }}
           body: |
-            Built from $github.sha
+            Built from ${{ github.sha }}
 
             Unzip, right-click install.ps1 and Run as Administrator, replug the mouse, run EggEngine.exe
             F1 aim toggle, F2 recoil toggle, F3 reload config, END quit.
@@ -148,4 +148,4 @@ jobs:
             EggFilter.zip
             EggFilter.cer
         env:
-          GITHUB_TOKEN: $secrets.GITHUB_TOKEN
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
